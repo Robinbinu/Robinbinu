@@ -126,7 +126,7 @@ const gapOk = (b) => b.length <= START_LEN || Math.abs(b.at(-1)[0] - b[0][0]) + 
 // body off the tail (never below the starting size, and never so far that the gap closes). Null if
 // the head would hit the body or close the gap to the tail.
 function replay(state, moves, meals, bombs) {
-  const b = state.body.slice(), eaten = [], booms = [], lengths = [];
+  const b = state.body.slice(), eaten = [], booms = new Map(), lengths = []; // booms: bomb key -> cells blown off
   let { pending, since } = state;
   for (const cell of moves) {
     const k = key(...cell), fresh = meals.has(k) && !eaten.includes(k);
@@ -142,8 +142,7 @@ function replay(state, moves, meals, bombs) {
     if (boom) {
       let cut = Math.min(Math.max(2, Math.floor(b.length * SHRINK)), b.length - START_LEN);
       while (cut > 0 && !gapOk(b.slice(cut))) cut--;
-      b.splice(0, Math.max(0, cut));
-      booms.push(k);
+      booms.set(k, b.splice(0, Math.max(0, cut)));
     }
     if (!gapOk(b)) return null;
     lengths.push(b.length);
@@ -194,7 +193,7 @@ function hunt(seed) {
   const path = state.body.slice(); // head positions; the first START_LEN form the starting body
   const lengths = [START_LEN]; // body length per tick
   const eatenAt = new Map(); // square key -> tick it was eaten or exploded
-  const explosions = []; // { tick, k }
+  const explosions = []; // { tick, k, lost: tail cells blown off }
   const remaining = new Set(food.keys());
   // Squares under the starting body vanish at once but do not grow the snake.
   const underStart = new Set();
@@ -291,7 +290,7 @@ function hunt(seed) {
       const k = key(...cell), tick = tickOf(path.length - 1);
       if (committed.after.eaten.includes(k) && remaining.delete(k)) {
         eatenAt.set(k, tick);
-        if (committed.after.booms.includes(k)) explosions.push({ tick, k });
+        if (committed.after.booms.has(k)) explosions.push({ tick, k, lost: committed.after.booms.get(k) });
         refill();
       }
       slotsAt.push(slots.slice());
@@ -355,6 +354,23 @@ for (const b of bites)
       shimmerB[b + i] = Math.max(shimmerB[b + i], FLICKER_B[i]);
     }
   });
+
+// Damage after each bomb: the body blinks red for HURT ticks, the whole picture shakes with an RGB
+// split for the length of GLITCH, and the board takes a brief red flash.
+const DAMAGE_RED = "#ff2a2a";
+const HURT = 28;
+const GLITCH = [[-4, 1], [4, -2], [-3, 0], [3, 2], [-2, -1], [2, 0], [-1, 1]];
+const RED_FLASH = [0.22, 0.12, 0.05];
+const hurt = new Array(TOTAL).fill(0), glitch = new Array(TOTAL).fill(""), redFlash = new Array(TOTAL).fill(0);
+for (const { tick } of explosions) {
+  for (let i = 0; i < HURT && tick + i < TOTAL; i++) hurt[tick + i] = Math.floor(i / 3) % 2 === 0 ? 1 : 0;
+  GLITCH.forEach(([dx, dy], i) => {
+    if (tick + i < TOTAL) glitch[tick + i] = `${dx},${dy}`;
+  });
+  RED_FLASH.forEach((v, i) => {
+    if (tick + i < TOTAL) redFlash[tick + i] = Math.max(redFlash[tick + i], v);
+  });
+}
 
 // ---- Drawing helpers ----------------------------------------------------------------------------
 const cx = (x) => PAD + x * STEP + CELL / 2;
@@ -433,20 +449,36 @@ function render(theme) {
       const delay = ((sweepAt(x, y) - (T + 6)) * TICK).toFixed(3);
       sweep += `<rect class="sw" style="--a:${a};--b:${b};--c:${c};animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}"/>`;
     }
-  // Explosions: a flash, a bursting ring and sixteen glowing shards in random palette colours.
+  // Explosions: a colour blast wave across nearby squares, a big flash, two shockwave rings, 24
+  // glowing shards, and the snake's lost tail blown off as tumbling debris.
   let booms = "";
-  explosions.forEach(({ tick, k }, e) => {
+  const cellRect = (x, y) => `x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}"`;
+  explosions.forEach(({ tick, k, lost }, e) => {
     const [x, y] = k.split(",").map(Number);
-    const delay = (tick * TICK).toFixed(3);
-    booms += `<rect class="flash" style="animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}" fill="${colours[(e + 3) % colours.length]}"/>`;
-    for (let s = 0; s < 16; s++) {
-      const angle = (s / 16) * Math.PI * 2 + rand(e * 31 + s) * 0.4;
-      const dist = 22 + rand(e * 17 + s * 3) * 32;
-      const size = 5 + Math.round(rand(e * 7 + s * 11) * 4);
+    const at = (t) => (t * TICK).toFixed(3), delay = at(tick);
+    for (let dx = -2; dx <= 2; dx++)
+      for (let dy = -2; dy <= 2; dy++) {
+        const d = Math.abs(dx) + Math.abs(dy);
+        if (!d || d > 2 || !inside(x + dx, y + dy)) continue;
+        const [a, b] = [1, 2].map((n) => colours[Math.floor(rand(e * 53 + dx * 7 + dy * 11 + n * 97) * colours.length)]);
+        booms += `<rect class="blast" style="--a:${a};--b:${b};animation-delay:${at(tick + d)}s" ${cellRect(x + dx, y + dy)}/>`;
+      }
+    booms += `<rect class="flash" style="animation-delay:${delay}s" ${cellRect(x, y)} fill="${colours[(e + 3) % colours.length]}"/>`;
+    for (let s = 0; s < 24; s++) {
+      const angle = (s / 24) * Math.PI * 2 + rand(e * 31 + s) * 0.3;
+      const dist = 30 + rand(e * 17 + s * 3) * 44;
+      const size = 5 + Math.round(rand(e * 7 + s * 11) * 5);
       const c = colours[Math.floor(rand(e * 13 + s * 5) * colours.length)];
       booms += `<rect class="shard" style="color:${c};--dx:${(Math.cos(angle) * dist).toFixed(1)}px;--dy:${(Math.sin(angle) * dist).toFixed(1)}px;--r:${Math.round(rand(e + s * 19) * 360)}deg;animation-delay:${delay}s" x="${cx(x) - size / 2}" y="${cy(y) - size / 2}" width="${size}" height="${size}" fill="${c}"/>`;
     }
-    booms += `<rect class="ring" style="animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}" fill="none" stroke="${colours[e % colours.length]}" stroke-width="2"/>`;
+    booms += `<rect class="ring" style="animation-delay:${delay}s" ${cellRect(x, y)} fill="none" stroke="${colours[e % colours.length]}" stroke-width="2.5"/>`;
+    booms += `<rect class="ring" style="animation-delay:${at(tick + 3)}s" ${cellRect(x, y)} fill="none" stroke="${colours[(e + 2) % colours.length]}" stroke-width="1.5"/>`;
+    // Debris: each blown-off tail square tumbles away from the blast, flickering red as it goes.
+    lost.forEach(([lx, ly], j) => {
+      const vx = lx - x || rand(e * 3 + j) - 0.5, vy = ly - y || rand(e * 5 + j) - 0.5, len = Math.hypot(vx, vy);
+      const dist = 24 + rand(e * 41 + j) * 34, jitter = () => (rand(e * 59 + j * 13 + dist) - 0.5) * 16;
+      booms += `<rect class="debris" style="--dx:${((vx / len) * dist + jitter()).toFixed(1)}px;--dy:${((vy / len) * dist + jitter()).toFixed(1)}px;--r:${Math.round((rand(e * 71 + j) - 0.5) * 540)}deg;animation-delay:${delay}s" ${cellRect(lx, ly)}/>`;
+    });
   });
   const foods = [...food.entries()]
     .map(([k, d], i) => {
@@ -483,6 +515,7 @@ function render(theme) {
 ${bodyPattern(theme.accent)}
 ${noisePattern("noiseA", 11)}
 ${noisePattern("noiseB", 97)}
+<filter id="rgb" x="-5%" y="-5%" width="110%" height="110%"><feColorMatrix in="SourceGraphic" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="r"/><feOffset in="r" dx="3" result="ro"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0" result="gb"/><feOffset in="gb" dx="-2" result="gbo"/><feBlend in="ro" in2="gbo" mode="screen"/></filter>
 <clipPath id="meter"><rect x="${PAD}" y="${METER_TOP + METER_PAD}" width="${BOARD_W}" height="${METER_H}"/></clipPath>
 </defs>
 <style>
@@ -496,13 +529,25 @@ ${keyframes("reveal", (t) => bodyDash(t), (v) => v)}
    with a matching glow; each slot is out of phase with the others. */
 .slot{animation-duration:${DUR};animation-timing-function:steps(1,end);animation-iteration-count:infinite}
 .slot rect{filter:drop-shadow(0 0 5px currentColor);animation:strobe ${(0.32 * PALETTE.length).toFixed(2)}s steps(1,end) infinite}
-/* Explosions: a coloured flash blooms from the bomb under a bursting ring, while glowing shards in
-   every colour fly out, hold their brightness, then fade. */
-.shard,.ring,.flash{opacity:0;transform-box:fill-box;transform-origin:center;animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.15,.8,.3,1)}
+/* Explosions: a coloured flash blooms from the bomb under two bursting rings, glowing shards in
+   every colour fly out and hold their brightness before fading, nearby squares flicker in a blast
+   wave, and the lost tail tumbles away as red-flickering debris. */
+.shard,.ring,.flash,.debris{opacity:0;transform-box:fill-box;transform-origin:center;animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.15,.8,.3,1)}
 .shard{animation-name:shard;filter:drop-shadow(0 0 3px currentColor)}.ring{animation-name:ring}.flash{animation-name:flash}
+.debris{animation-name:debris;fill:${theme.accent}}
+@keyframes debris{0%{opacity:1;fill:${DAMAGE_RED};transform:translate(0,0) rotate(0) scale(1)}${pct(2)}{fill:${theme.accent}}${pct(4)}{fill:${DAMAGE_RED}}${pct(7)}{fill:${theme.accent}}${pct(24)}{opacity:0;transform:translate(var(--dx),var(--dy)) rotate(var(--r)) scale(.35)}100%{opacity:0}}
+.blast{opacity:0;animation:blast ${DUR} steps(1,end) infinite}
+@keyframes blast{0%{opacity:.95;fill:var(--a)}${pct(1)}{opacity:.25}${pct(2)}{opacity:.85;fill:var(--b)}${pct(3)}{opacity:.3}${pct(4)}{opacity:.6;fill:var(--a)}${pct(6)}{opacity:0}100%{opacity:0}}
+/* Damage: the screen glitches (shake + RGB split), the board flashes red, the body blinks red. */
+.screen{animation:glitch ${DUR} steps(1,end) infinite}
+${keyframes("glitch", (t) => glitch[t], (v) => (v ? `transform:translate(${v.split(",")[0]}px,${v.split(",")[1]}px);filter:url(#rgb)` : "transform:none;filter:none"))}
+.redflash{opacity:0;animation:redflash ${DUR} steps(1,end) infinite}
+${keyframes("redflash", (t) => redFlash[t], (v) => `opacity:${v}`)}
+.hurt{opacity:0;animation:hurt ${DUR} steps(1,end) infinite}
+${keyframes("hurt", (t) => hurt[t], (v) => `opacity:${v}`)}
 @keyframes shard{0%{opacity:1;transform:translate(0,0) rotate(0) scale(1)}${pct(12)}{opacity:1;transform:translate(calc(var(--dx) * .85),calc(var(--dy) * .85)) rotate(calc(var(--r) * .85)) scale(.8)}${pct(20)}{opacity:0;transform:translate(var(--dx),var(--dy)) rotate(var(--r)) scale(.3)}100%{opacity:0}}
-@keyframes ring{0%{opacity:1;transform:scale(1)}${pct(10)}{opacity:0;transform:scale(5)}100%{opacity:0}}
-@keyframes flash{0%{opacity:.95;transform:scale(1)}${pct(6)}{opacity:0;transform:scale(2.6)}100%{opacity:0}}
+@keyframes ring{0%{opacity:1;transform:scale(1)}${pct(12)}{opacity:0;transform:scale(7)}100%{opacity:0}}
+@keyframes flash{0%{opacity:1;transform:scale(1)}${pct(8)}{opacity:0;transform:scale(4)}100%{opacity:0}}
 @keyframes strobe{${PALETTE.map((c, i) => `${((i * 100) / PALETTE.length).toFixed(2)}%{opacity:1;fill:${c};color:${c}}${(((i + 0.55) * 100) / PALETTE.length).toFixed(2)}%{opacity:0}`).join("")}100%{opacity:0}}
 /* Finale sweep: each cell flickers through three palette colours, diffusion-style, then clears. */
 .sw{opacity:0;animation:sweep ${DUR} steps(1,end) infinite}
@@ -534,6 +579,7 @@ ${keyframes("sb", (t) => shimmerB[t], (v) => `opacity:${v}`)}
 text.ro:not([style]){opacity:1}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}.ro{opacity:1}}
 </style>
+<g class="screen">
 <g fill="${theme.dots[0]}">${board}</g>
 ${foods}
 <g>${sweep}</g>
@@ -543,11 +589,14 @@ ${Array.from({ length: BLINKING }, (_, i) => `<g class="slot" opacity="0" style=
 <path class="sa" d="${trail}" fill="none" stroke="url(#noiseA)" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 <path class="sb" d="${trail}" fill="none" stroke="url(#noiseB)" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 <rect class="head" width="${CELL}" height="${CELL}" fill="${theme.accent}"/>
+<path class="hurt" d="${trail}" fill="none" stroke="${DAMAGE_RED}" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 </g>
+<rect class="redflash" x="${PAD - 1}" y="${PAD - 1}" width="${BOARD_W + 2}" height="${BOARD_H + 2}" fill="${DAMAGE_RED}"/>
 <g>${booms}</g>
 <line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${METER_TOP + METER_PAD + METER_H + 0.5}" y2="${METER_TOP + METER_PAD + METER_H + 0.5}" stroke="${theme.line}"/>
 <g clip-path="url(#meter)">${bars}<rect class="beam" x="${PAD}" y="${METER_TOP + METER_PAD}" width="${beamW}" height="${METER_H}" fill="${theme.accent}" fill-opacity=".07"/><line class="beam" x1="${PAD + beamW}" x2="${PAD + beamW}" y1="${METER_TOP + METER_PAD}" y2="${METER_TOP + METER_PAD + METER_H}" stroke="${theme.accent}" stroke-opacity=".6"/></g>
 ${readouts}
+</g>
 </svg>
 `;
 }

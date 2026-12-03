@@ -18,7 +18,7 @@ const BOARD_W = COLS * STEP - GAP, BOARD_H = ROWS * STEP - GAP;
 const METER_TOP = PAD + BOARD_H + 22, METER_H = 40, METER_PAD = 16;
 const WIDTH = BOARD_W + PAD * 2, HEIGHT = METER_TOP + METER_PAD + METER_H + 8;
 
-const TICK = 0.05; // seconds per snake move; everything else steps on this beat
+const TICK = 0.04; // seconds per snake move; everything else steps on this beat
 // Colour lives only in motion: the target's strobe and the finale sweep cycle this retro palette,
 // while the board stays in quiet greys and orange belongs to the snake.
 const PALETTE = ["#ff4d79", "#a78bfa", "#4d9bff", "#00e0b0", "#3ddc84", "#fff36b"];
@@ -77,20 +77,24 @@ const days = data.weeks.flatMap((w, x) => w.contributionDays.map((d) => ({ x, y:
 if (data.weeks.length > COLS) throw new Error(`calendar has ${data.weeks.length} weeks, expected at most ${COLS}`);
 
 // ---- Simulation -------------------------------------------------------------------------------
-// The snake grows by one square per bite with no cap. It hunts random targets: for each, it finds
-// a shortest path around its own body (accounting for the tail moving out of the way), replays
-// that path exactly, and only commits if the head can still reach the tail afterwards, so it can
-// never box itself in. When no target is safe it stalls by circling towards its tail and retries.
+// A few squares blink at a time and the snake hunts one of them, routing around its own body and
+// treating every other (grey) square as a wall. Some blinking squares are secretly bombs: reaching
+// one sets off an explosion that costs the snake part of its length. If no clean route exists it
+// pushes through grey squares, and after eating one it takes a random turn before re-planning.
+// It never overlaps itself and always keeps an empty square between its head and its tail.
 const key = (x, y) => `${x},${y}`;
 const food = new Map(days.filter((d) => d.level > 0).map((d) => [key(d.x, d.y), d]));
 const inside = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS;
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const BLINKING = 3; // squares blinking at once
+const BOMB_RATE = 0.2; // chance a newly blinking square is a bomb
+const SHRINK = 0.3; // share of its length a bomb takes from the snake
 
 // Seeded by the calendar's last day, so the hunt changes daily but each day renders identically.
 const daySeed = Number(data.weeks.at(-1).contributionDays.at(-1).date.replaceAll("-", "")) % 100000;
 
-// Breadth-first search from the head. `blocked(k, step)` says whether cell k is occupied when the
-// head would arrive there on move `step`.
+// Breadth-first search from the head. `blocked(k, step)` says whether cell k is closed to the head
+// when it would arrive there on move `step`.
 function search(start, isGoal, blocked) {
   const prev = new Map([[key(...start), null]]);
   let frontier = [start];
@@ -117,25 +121,34 @@ function search(start, isGoal, blocked) {
 // at least one empty square between them.
 const gapOk = (b) => b.length <= START_LEN || Math.abs(b.at(-1)[0] - b[0][0]) + Math.abs(b.at(-1)[1] - b[0][1]) >= 2;
 
-// Replays moves exactly. Bites join a digestion backlog; the tail holds still (the body grows)
-// only when a backlog square is digested, otherwise it advances. Null if the head would hit the
-// body or close the gap to the tail.
-function replay(state, moves, meals) {
-  const b = state.body.slice(), eaten = [], lengths = [];
+// Replays moves exactly. Squares eaten join a digestion backlog; the tail holds still (the body
+// grows) only when a backlog square is digested, otherwise it advances. A bomb cuts SHRINK of the
+// body off the tail (never below the starting size, and never so far that the gap closes). Null if
+// the head would hit the body or close the gap to the tail.
+function replay(state, moves, meals, bombs) {
+  const b = state.body.slice(), eaten = [], booms = [], lengths = [];
   let { pending, since } = state;
   for (const cell of moves) {
-    const k = key(...cell);
-    if (meals.has(k) && !eaten.includes(k)) eaten.push(k), pending++;
+    const k = key(...cell), fresh = meals.has(k) && !eaten.includes(k);
+    const boom = fresh && bombs.has(k);
+    if (fresh) eaten.push(k);
+    if (fresh && !boom) pending++;
     const grows = pending > 0 && since >= DIGEST - 1;
     const occupied = new Set((grows ? b : b.slice(1)).map((c) => key(...c)));
     if (occupied.has(k)) return null;
     b.push(cell);
     if (grows) pending--, (since = 0);
     else b.shift(), since++;
+    if (boom) {
+      let cut = Math.min(Math.max(2, Math.floor(b.length * SHRINK)), b.length - START_LEN);
+      while (cut > 0 && !gapOk(b.slice(cut))) cut--;
+      b.splice(0, Math.max(0, cut));
+      booms.push(k);
+    }
     if (!gapOk(b)) return null;
     lengths.push(b.length);
   }
-  return { body: b, eaten, pending, since, lengths };
+  return { body: b, eaten, booms, pending, since, lengths };
 }
 
 // Survival test: can the head reach a square of its current body after that square has been
@@ -176,63 +189,118 @@ const tickOf = (i) => i - (START_LEN - 1); // path index -> tick at which the he
 // several seeds are tried and the first run that eats every square is kept (else the best).
 function hunt(seed) {
   const random = () => rand(seed++);
+  const shuffled = (list) => list.map((v) => [random(), v]).sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   let state = { body: [[0, 3], [1, 3], [2, 3]], pending: 0, since: 0 }; // body runs tail to head
   const path = state.body.slice(); // head positions; the first START_LEN form the starting body
   const lengths = [START_LEN]; // body length per tick
-  const targets = []; // square being hunted per tick (null once everything is eaten)
-  const eatenAt = new Map(); // food key -> tick
+  const eatenAt = new Map(); // square key -> tick it was eaten or exploded
+  const explosions = []; // { tick, k }
   const remaining = new Set(food.keys());
   // Squares under the starting body vanish at once but do not grow the snake.
   const underStart = new Set();
   for (const c of state.body) if (remaining.delete(key(...c))) eatenAt.set(key(...c), 0), underStart.add(key(...c));
 
-  const pick = () => [...remaining][Math.floor(random() * remaining.size)];
-  let target = pick(), stall = 0, stalls = 0;
-  targets.push(target);
-  // Hunt until every square is eaten, then keep moving until the backlog is digested.
-  while ((remaining.size || state.pending) && stall < 400) {
-    const body = state.body;
-    const order = new Map(body.map((c, j) => [key(...c), j]));
-    // A body segment j (0 = tail) has moved on by the time the head makes move j + 1.
-    const near = nearTail(body);
-    const blocked = (k, step) => (order.has(k) && order.get(k) >= step) || near(k, step);
-    let committed = null;
-    for (const goal of remaining.size ? [target, ...Array.from({ length: 10 }, pick)] : []) {
-      if (!remaining.has(goal)) continue;
-      const route = search(body.at(-1), (k) => k === goal, blocked);
-      const after = route && replay(state, route, remaining);
-      if (after && escapes(after.body)) {
-        committed = { route, after, goal };
-        target = goal;
-        break;
-      }
+  // Blinking squares: BLINKING slots, refilled with random remaining squares; some are bombs.
+  const slots = new Array(BLINKING).fill(null), bombs = new Set();
+  const refill = () => {
+    for (let i = 0; i < BLINKING; i++) {
+      if (slots[i] && remaining.has(slots[i])) continue;
+      const free = [...remaining].filter((k) => !slots.includes(k));
+      slots[i] = free.length ? free[Math.floor(random() * free.length)] : null;
+      if (slots[i] && random() < BOMB_RATE) bombs.add(slots[i]);
     }
+  };
+  refill();
+  const slotsAt = [slots.slice()]; // blinking squares per tick
+
+  let target = slots[0], stall = 0, stalls = 0, randomTurn = false;
+  // Hunt until every square is gone, then keep moving until the backlog is digested.
+  while ((remaining.size || state.pending) && stall < 400) {
+    const body = state.body, head = body.at(-1);
+    const order = new Map(body.map((c, j) => [key(...c), j]));
+    const near = nearTail(body);
+    // A body segment j (0 = tail) has moved on by the time the head makes move j + 1.
+    const bodyBlocked = (k, step) => (order.has(k) && order.get(k) >= step) || near(k, step);
+    const blinking = new Set(slots.filter(Boolean));
+    const grey = (k) => remaining.has(k) && !blinking.has(k);
+    let committed = null;
+
+    if (randomTurn) {
+      // After eating a grey square: a random turn, preferring to turn rather than go straight.
+      const [hx, hy] = head, [px, py] = body.at(-2) ?? head;
+      const turns = shuffled(NEIGHBOURS.filter(([dx, dy]) => dx !== hx - px || dy !== hy - py));
+      for (const [dx, dy] of turns) {
+        const cell = [hx + dx, hy + dy];
+        if (!inside(...cell)) continue;
+        const after = replay(state, [cell], remaining, bombs);
+        if (after && escapes(after.body)) {
+          committed = { route: [cell], after };
+          break;
+        }
+      }
+      randomTurn = false;
+    }
+
+    if (!committed) {
+      const goals = [target, ...shuffled([...blinking].filter((k) => k !== target))].filter((k) => k && remaining.has(k));
+      // First choice: a clean route that touches nothing but the goal.
+      for (const goal of goals) {
+        const route = search(head, (k) => k === goal, (k, step) => bodyBlocked(k, step) || (remaining.has(k) && k !== goal));
+        const after = route && replay(state, route, remaining, bombs);
+        if (after && escapes(after.body)) {
+          committed = { route, after };
+          target = goal;
+          break;
+        }
+      }
+      // No clean route: push through grey squares, stopping at the first one eaten.
+      if (!committed)
+        for (const goal of goals) {
+          let route = search(head, (k) => k === goal, (k, step) => bodyBlocked(k, step) || (blinking.has(k) && k !== goal));
+          if (!route) continue;
+          const firstGrey = route.findIndex((c) => grey(key(...c)));
+          if (firstGrey >= 0) route = route.slice(0, firstGrey + 1);
+          const after = replay(state, route, remaining, bombs);
+          if (after && escapes(after.body)) {
+            committed = { route, after };
+            target = goal;
+            randomTurn = firstGrey >= 0;
+            break;
+          }
+        }
+    }
+
     if (!committed) {
       // Stall: take the safe move that keeps the most room, then try again.
       let best = null;
       for (const [dx, dy] of NEIGHBOURS) {
-        const cell = [body.at(-1)[0] + dx, body.at(-1)[1] + dy];
+        const cell = [head[0] + dx, head[1] + dy];
         if (!inside(...cell)) continue;
-        const after = replay(state, [cell], remaining);
+        const after = replay(state, [cell], remaining, bombs);
         if (!after) continue;
         const safe = escapes(after.body), space = room(after.body);
         if (!best || (safe && !best.safe) || (safe === best.safe && space > best.space)) best = { route: [cell], after, safe, space };
       }
       if (!best) break; // boxed in: the run ends here
-      committed = { ...best, goal: remaining.size ? target : null };
+      committed = best;
       stall++, stalls++;
     } else stall = 0;
+
     for (const cell of committed.route) {
       path.push(cell);
-      const k = key(...cell);
-      if (committed.after.eaten.includes(k) && remaining.delete(k)) eatenAt.set(k, tickOf(path.length - 1));
+      const k = key(...cell), tick = tickOf(path.length - 1);
+      if (committed.after.eaten.includes(k) && remaining.delete(k)) {
+        eatenAt.set(k, tick);
+        if (committed.after.booms.includes(k)) explosions.push({ tick, k });
+        refill();
+      }
+      slotsAt.push(slots.slice());
     }
     lengths.push(...committed.after.lengths);
-    targets.push(...committed.route.map(() => committed.goal));
     state = committed.after;
-    if (!remaining.has(target) && remaining.size) target = pick();
+    if (!remaining.has(target)) target = slots.find(Boolean) ?? null;
   }
-  return { path, eatenAt, underStart, stalls, lengths, targets, uneaten: remaining.size, undigested: state.pending };
+  return { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, uneaten: remaining.size, undigested: state.pending };
 }
 
 // Prefer runs that eat everything, then runs that finish digesting it.
@@ -243,7 +311,7 @@ for (let attempt = 0; attempt < 40; attempt++) {
   if (!run || shortfall(r) < shortfall(run)) run = r;
   if (!shortfall(run)) break;
 }
-const { path, eatenAt, underStart, stalls, lengths, targets, uneaten } = run;
+const { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, uneaten } = run;
 
 const T = tickOf(path.length - 1) + 1; // ticks of movement
 const TOTAL = T + FINALE;
@@ -252,13 +320,17 @@ const sweepAt = (x, y) => T + 6 + Math.round(x * 1.1 + rand(x * 31 + y * 17 + 9)
 const DUR = `${(TOTAL * TICK).toFixed(2)}s`;
 const pct = (t) => `${((Math.max(0, t) / TOTAL) * 100).toFixed(3)}%`;
 
-// Length per tick comes straight from the simulation (digestion included); bites drive the shimmer.
-const bites = [...eatenAt].filter(([k]) => !underStart.has(k)).map(([, t]) => t).sort((a, b) => a - b);
+// Length per tick comes straight from the simulation (digestion and explosions included). Real
+// bites drive the shimmer; the eaten readout counts every square gone, bombs included.
+const bombed = new Set(explosions.map((e) => e.k));
+const gone = [...eatenAt].filter(([k]) => !underStart.has(k));
+const bites = gone.filter(([k]) => !bombed.has(k)).map(([, t]) => t).sort((a, b) => a - b);
+const goneTicks = gone.map(([, t]) => t).sort((a, b) => a - b);
 const lengthAt = [], eatenAtTick = [];
-for (let t = 0, b = 0; t < TOTAL; t++) {
-  while (b < bites.length && bites[b] <= t) b++;
+for (let t = 0, g = 0; t < TOTAL; t++) {
+  while (g < goneTicks.length && goneTicks[g] <= t) g++;
   lengthAt.push(lengths[Math.min(t, lengths.length - 1)]);
-  eatenAtTick.push(b);
+  eatenAtTick.push(g);
 }
 const eatenCountAt = (t) => eatenAtTick[t];
 
@@ -361,6 +433,21 @@ function render(theme) {
       const delay = ((sweepAt(x, y) - (T + 6)) * TICK).toFixed(3);
       sweep += `<rect class="sw" style="--a:${a};--b:${b};--c:${c};animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}"/>`;
     }
+  // Explosions: a flash, a bursting ring and sixteen glowing shards in random palette colours.
+  let booms = "";
+  explosions.forEach(({ tick, k }, e) => {
+    const [x, y] = k.split(",").map(Number);
+    const delay = (tick * TICK).toFixed(3);
+    booms += `<rect class="flash" style="animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}" fill="${colours[(e + 3) % colours.length]}"/>`;
+    for (let s = 0; s < 16; s++) {
+      const angle = (s / 16) * Math.PI * 2 + rand(e * 31 + s) * 0.4;
+      const dist = 22 + rand(e * 17 + s * 3) * 32;
+      const size = 5 + Math.round(rand(e * 7 + s * 11) * 4);
+      const c = colours[Math.floor(rand(e * 13 + s * 5) * colours.length)];
+      booms += `<rect class="shard" style="color:${c};--dx:${(Math.cos(angle) * dist).toFixed(1)}px;--dy:${(Math.sin(angle) * dist).toFixed(1)}px;--r:${Math.round(rand(e + s * 19) * 360)}deg;animation-delay:${delay}s" x="${cx(x) - size / 2}" y="${cy(y) - size / 2}" width="${size}" height="${size}" fill="${c}"/>`;
+    }
+    booms += `<rect class="ring" style="animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}" fill="none" stroke="${colours[e % colours.length]}" stroke-width="2"/>`;
+  });
   const foods = [...food.entries()]
     .map(([k, d], i) => {
       const t = eatenAt.get(k);
@@ -405,9 +492,17 @@ ${keyframes("reveal", (t) => bodyDash(t), (v) => v)}
 .snake{animation:fade ${DUR} steps(1,end) infinite}
 @keyframes fade{0%{opacity:1}${pct(T + 2)}{opacity:.6}${pct(T + 4)}{opacity:.3}${pct(T + 6)}{opacity:0}100%{opacity:1}}
 .head{filter:drop-shadow(0 0 4px ${theme.accent});animation:head ${DUR} steps(1,end) infinite}
-.target{animation:target ${DUR} steps(1,end) infinite}
-/* The hunted square strobes about three times a second, cycling the palette with a matching glow. */
-.target rect{filter:drop-shadow(0 0 5px currentColor);animation:strobe ${(0.32 * PALETTE.length).toFixed(2)}s steps(1,end) infinite}
+/* Blinking squares (bombs look the same) strobe about three times a second, cycling the palette
+   with a matching glow; each slot is out of phase with the others. */
+.slot{animation-duration:${DUR};animation-timing-function:steps(1,end);animation-iteration-count:infinite}
+.slot rect{filter:drop-shadow(0 0 5px currentColor);animation:strobe ${(0.32 * PALETTE.length).toFixed(2)}s steps(1,end) infinite}
+/* Explosions: a coloured flash blooms from the bomb under a bursting ring, while glowing shards in
+   every colour fly out, hold their brightness, then fade. */
+.shard,.ring,.flash{opacity:0;transform-box:fill-box;transform-origin:center;animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.15,.8,.3,1)}
+.shard{animation-name:shard;filter:drop-shadow(0 0 3px currentColor)}.ring{animation-name:ring}.flash{animation-name:flash}
+@keyframes shard{0%{opacity:1;transform:translate(0,0) rotate(0) scale(1)}${pct(12)}{opacity:1;transform:translate(calc(var(--dx) * .85),calc(var(--dy) * .85)) rotate(calc(var(--r) * .85)) scale(.8)}${pct(20)}{opacity:0;transform:translate(var(--dx),var(--dy)) rotate(var(--r)) scale(.3)}100%{opacity:0}}
+@keyframes ring{0%{opacity:1;transform:scale(1)}${pct(10)}{opacity:0;transform:scale(5)}100%{opacity:0}}
+@keyframes flash{0%{opacity:.95;transform:scale(1)}${pct(6)}{opacity:0;transform:scale(2.6)}100%{opacity:0}}
 @keyframes strobe{${PALETTE.map((c, i) => `${((i * 100) / PALETTE.length).toFixed(2)}%{opacity:1;fill:${c};color:${c}}${(((i + 0.55) * 100) / PALETTE.length).toFixed(2)}%{opacity:0}`).join("")}100%{opacity:0}}
 /* Finale sweep: each cell flickers through three palette colours, diffusion-style, then clears. */
 .sw{opacity:0;animation:sweep ${DUR} steps(1,end) infinite}
@@ -415,15 +510,17 @@ ${keyframes("reveal", (t) => bodyDash(t), (v) => v)}
   ["opacity:.95;fill:var(--a)"], ["opacity:.25"], ["opacity:.9;fill:var(--b)"], ["opacity:.15"],
   ["opacity:.75;fill:var(--c)"], ["opacity:.35;fill:var(--a)"], ["opacity:.12"], ["opacity:0"],
 ].map(([v], i) => `${pct(T + 6 + i)}{${v}}`).join("")}100%{opacity:0}}
-${keyframes(
-  "target",
-  (t) => (t < T ? targets[t] : null),
-  (k) => {
-    if (!k) return "opacity:0";
-    const [x, y] = k.split(",").map(Number);
-    return `opacity:1;transform:translate(${cx(x) - CELL / 2}px,${cy(y) - CELL / 2}px)`;
-  },
-)}
+${Array.from({ length: BLINKING }, (_, i) =>
+  keyframes(
+    `slot${i}`,
+    (t) => (t < T ? slotsAt[Math.min(t, slotsAt.length - 1)][i] : null),
+    (k) => {
+      if (!k) return "opacity:0";
+      const [x, y] = k.split(",").map(Number);
+      return `opacity:1;transform:translate(${cx(x) - CELL / 2}px,${cy(y) - CELL / 2}px)`;
+    },
+  ),
+).join("\n")}
 ${keyframes("head", (t) => path[Math.min(t, T - 1) + START_LEN - 1], ([x, y]) => `transform:translate(${cx(x) - CELL / 2}px,${cy(y) - CELL / 2}px)`)}
 .sa{animation:sa ${DUR} steps(1,end) infinite}.sb{animation:sb ${DUR} steps(1,end) infinite}
 ${keyframes("sa", (t) => shimmerA[t], (v) => `opacity:${v}`)}
@@ -440,13 +537,14 @@ text.ro:not([style]){opacity:1}
 <g fill="${theme.dots[0]}">${board}</g>
 ${foods}
 <g>${sweep}</g>
-<g class="target" opacity="0"><rect width="${CELL}" height="${CELL}"/></g>
+${Array.from({ length: BLINKING }, (_, i) => `<g class="slot" opacity="0" style="animation-name:slot${i}"><rect width="${CELL}" height="${CELL}" style="animation-delay:${(-i * 0.64).toFixed(2)}s"/></g>`).join("")}
 <g class="snake" clip-path="url(#board)" mask="url(#body)">
 <path d="${trail}" fill="none" stroke="url(#paint)" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 <path class="sa" d="${trail}" fill="none" stroke="url(#noiseA)" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 <path class="sb" d="${trail}" fill="none" stroke="url(#noiseB)" stroke-width="${CELL}" stroke-dasharray="${CELL} ${GAP}" stroke-dashoffset="${CELL / 2}" stroke-linejoin="miter"/>
 <rect class="head" width="${CELL}" height="${CELL}" fill="${theme.accent}"/>
 </g>
+<g>${booms}</g>
 <line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${METER_TOP + METER_PAD + METER_H + 0.5}" y2="${METER_TOP + METER_PAD + METER_H + 0.5}" stroke="${theme.line}"/>
 <g clip-path="url(#meter)">${bars}<rect class="beam" x="${PAD}" y="${METER_TOP + METER_PAD}" width="${beamW}" height="${METER_H}" fill="${theme.accent}" fill-opacity=".07"/><line class="beam" x1="${PAD + beamW}" x2="${PAD + beamW}" y1="${METER_TOP + METER_PAD}" y2="${METER_TOP + METER_PAD + METER_H}" stroke="${theme.accent}" stroke-opacity=".6"/></g>
 ${readouts}
@@ -456,4 +554,4 @@ ${readouts}
 
 mkdirSync(out, { recursive: true });
 for (const theme of Object.values(themes)) writeFileSync(join(out, theme.file), render(theme));
-console.log(`${food.size} squares (${uneaten} uneaten), ${T} moves (${stalls} stalls), ${DUR} loop, max length ${Math.max(...lengthAt)}, ${data.totalContributions} contributions`);
+console.log(`${food.size} squares (${uneaten} uneaten, ${explosions.length} bombs), ${T} moves (${stalls} stalls), ${DUR} loop, max length ${Math.max(...lengthAt)}, ${data.totalContributions} contributions`);

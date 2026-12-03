@@ -1,6 +1,7 @@
 // Renders the profile README art from the live GitHub contribution calendar: a snake that eats
-// every active square, grows as it eats and shimmers in diffusion noise with each bite, above the
-// telemetry meter from robinbinu.github.io, stepping in time with the snake.
+// every active square, grows as it eats and shimmers in diffusion noise with each bite, above a
+// telemetry HUD that reads the simulation out live: length, range to target, search effort, bomb
+// rolls, blast yields and a length trace, all stepping in time with the snake.
 //
 // Usage: GITHUB_TOKEN=... node scripts/render.mjs [user]   (writes dist/snake.svg, dist/snake-light.svg)
 //        CALENDAR=path/to/calendar.json node scripts/render.mjs   (render from a saved API response)
@@ -15,10 +16,15 @@ const out = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
 const CELL = 12, GAP = 3, STEP = CELL + GAP, PAD = 16;
 const COLS = 53, ROWS = 7;
 const BOARD_W = COLS * STEP - GAP, BOARD_H = ROWS * STEP - GAP;
-const METER_TOP = PAD + BOARD_H + 22, METER_H = 40, METER_PAD = 16;
-const WIDTH = BOARD_W + PAD * 2, HEIGHT = METER_TOP + METER_PAD + METER_H + 8;
+// HUD: a row of readouts (labels over values), then a length trace with a seconds ruler and a footer.
+const HUD_TOP = PAD + BOARD_H + 18;
+const LABEL_Y = HUD_TOP + 11, VALUE_Y = HUD_TOP + 26;
+const GRAPH_TOP = HUD_TOP + 37, GRAPH_BOT = HUD_TOP + 65;
+const FOOT_Y = GRAPH_BOT + 17;
+const WIDTH = BOARD_W + PAD * 2, HEIGHT = FOOT_Y + 7;
 
 const TICK = 0.04; // seconds per snake move; everything else steps on this beat
+const PER_SEC = Math.round(1 / TICK);
 // Colour lives only in motion: the target's strobe and the finale sweep cycle this retro palette,
 // while the board stays in quiet greys and orange belongs to the snake.
 const PALETTE = ["#ff4d79", "#a78bfa", "#4d9bff", "#00e0b0", "#3ddc84", "#fff36b"];
@@ -77,7 +83,7 @@ const days = data.weeks.flatMap((w, x) => w.contributionDays.map((d) => ({ x, y:
 if (data.weeks.length > COLS) throw new Error(`calendar has ${data.weeks.length} weeks, expected at most ${COLS}`);
 
 // ---- Simulation -------------------------------------------------------------------------------
-// A few squares blink at a time and the snake hunts one of them, routing around its own body and
+// One square blinks at a time (BLINKING) and the snake hunts it, routing around its own body and
 // treating every other (grey) square as a wall. Some blinking squares are secretly bombs: reaching
 // one sets off an explosion that costs the snake part of its length. If no clean route exists it
 // pushes through grey squares, and after eating one it takes a random turn before re-planning.
@@ -86,15 +92,19 @@ const key = (x, y) => `${x},${y}`;
 const food = new Map(days.filter((d) => d.level > 0).map((d) => [key(d.x, d.y), d]));
 const inside = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS;
 const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-const BLINKING = 3; // squares blinking at once
-const BOMB_RATE = 0.2; // chance a newly blinking square is a bomb
-const SHRINK = 0.3; // share of its length a bomb takes from the snake
+const BLINKING = 1; // squares blinking at once
+const BOMB_RATE = 0.3; // chance a newly blinking square is a bomb
+// Each bomb has a random power (POWER range): it scales the blast's size, the screen shake and the
+// damage, which takes SHRINK × power of the snake's length (about 15% for a pop, nearly half for a big one).
+const SHRINK = 0.3;
+const POWER = [0.5, 1.6];
 
 // Seeded by the calendar's last day, so the hunt changes daily but each day renders identically.
 const daySeed = Number(data.weeks.at(-1).contributionDays.at(-1).date.replaceAll("-", "")) % 100000;
 
 // Breadth-first search from the head. `blocked(k, step)` says whether cell k is closed to the head
 // when it would arrive there on move `step`.
+let visits = 0; // squares expanded by every search so far, read out as NODES
 function search(start, isGoal, blocked) {
   const prev = new Map([[key(...start), null]]);
   let frontier = [start];
@@ -108,12 +118,14 @@ function search(start, isGoal, blocked) {
         if (isGoal(k, step)) {
           const route = [];
           for (let c = [nx, ny]; key(...c) !== key(...start); c = prev.get(key(...c))) route.unshift(c);
+          visits += prev.size;
           return route;
         }
         next.push([nx, ny]);
       }
     frontier = next;
   }
+  visits += prev.size;
   return null;
 }
 
@@ -122,11 +134,11 @@ function search(start, isGoal, blocked) {
 const gapOk = (b) => b.length <= START_LEN || Math.abs(b.at(-1)[0] - b[0][0]) + Math.abs(b.at(-1)[1] - b[0][1]) >= 2;
 
 // Replays moves exactly. Squares eaten join a digestion backlog; the tail holds still (the body
-// grows) only when a backlog square is digested, otherwise it advances. A bomb cuts SHRINK of the
+// grows) only when a backlog square is digested, otherwise it advances. A bomb cuts SHRINK × power of the
 // body off the tail (never below the starting size, and never so far that the gap closes). Null if
 // the head would hit the body or close the gap to the tail.
 function replay(state, moves, meals, bombs) {
-  const b = state.body.slice(), eaten = [], booms = new Map(), lengths = []; // booms: bomb key -> cells blown off
+  const b = state.body.slice(), eaten = [], booms = new Map(), lengths = []; // booms: bomb key -> { lost cells, power }
   let { pending, since } = state;
   for (const cell of moves) {
     const k = key(...cell), fresh = meals.has(k) && !eaten.includes(k);
@@ -140,9 +152,9 @@ function replay(state, moves, meals, bombs) {
     if (grows) pending--, (since = 0);
     else b.shift(), since++;
     if (boom) {
-      let cut = Math.min(Math.max(2, Math.floor(b.length * SHRINK)), b.length - START_LEN);
+      let cut = Math.min(Math.max(2, Math.floor(b.length * SHRINK * bombs.get(k))), b.length - START_LEN);
       while (cut > 0 && !gapOk(b.slice(cut))) cut--;
-      booms.set(k, b.splice(0, Math.max(0, cut)));
+      booms.set(k, { lost: b.splice(0, Math.max(0, cut)), power: bombs.get(k) });
     }
     if (!gapOk(b)) return null;
     lengths.push(b.length);
@@ -193,24 +205,29 @@ function hunt(seed) {
   const path = state.body.slice(); // head positions; the first START_LEN form the starting body
   const lengths = [START_LEN]; // body length per tick
   const eatenAt = new Map(); // square key -> tick it was eaten or exploded
-  const explosions = []; // { tick, k, lost: tail cells blown off }
+  const explosions = []; // { tick, k, lost: tail cells blown off, power }
   const remaining = new Set(food.keys());
   // Squares under the starting body vanish at once but do not grow the snake.
   const underStart = new Set();
   for (const c of state.body) if (remaining.delete(key(...c))) eatenAt.set(key(...c), 0), underStart.add(key(...c));
 
   // Blinking squares: BLINKING slots, refilled with random remaining squares; some are bombs.
-  const slots = new Array(BLINKING).fill(null), bombs = new Set();
+  const slots = new Array(BLINKING).fill(null), bombs = new Map(); // bomb key -> power
+  const rolls = new Map(); // blinking square -> the roll that armed it (or not), shown in the HUD
   const refill = () => {
     for (let i = 0; i < BLINKING; i++) {
       if (slots[i] && remaining.has(slots[i])) continue;
       const free = [...remaining].filter((k) => !slots.includes(k));
       slots[i] = free.length ? free[Math.floor(random() * free.length)] : null;
-      if (slots[i] && random() < BOMB_RATE) bombs.add(slots[i]);
+      if (!slots[i]) continue;
+      const roll = random();
+      rolls.set(slots[i], roll);
+      if (roll < BOMB_RATE) bombs.set(slots[i], POWER[0] + random() * (POWER[1] - POWER[0]));
     }
   };
   refill();
-  const slotsAt = [slots.slice()]; // blinking squares per tick
+  // Per tick: blinking squares, the decision mode and the search effort behind the current move.
+  const slotsAt = [slots.slice()], modeAt = ["HUNT"], nodesAt = [0];
 
   let target = slots[0], stall = 0, stalls = 0, randomTurn = false;
   // Hunt until every square is gone, then keep moving until the backlog is digested.
@@ -222,7 +239,8 @@ function hunt(seed) {
     const bodyBlocked = (k, step) => (order.has(k) && order.get(k) >= step) || near(k, step);
     const blinking = new Set(slots.filter(Boolean));
     const grey = (k) => remaining.has(k) && !blinking.has(k);
-    let committed = null;
+    const visitsBefore = visits;
+    let committed = null, mode = "HUNT";
 
     if (randomTurn) {
       // After eating a grey square: a random turn, preferring to turn rather than go straight.
@@ -234,6 +252,7 @@ function hunt(seed) {
         const after = replay(state, [cell], remaining, bombs);
         if (after && escapes(after.body)) {
           committed = { route: [cell], after };
+          mode = "DRIFT";
           break;
         }
       }
@@ -264,6 +283,7 @@ function hunt(seed) {
             committed = { route, after };
             target = goal;
             randomTurn = firstGrey >= 0;
+            mode = "FORCE";
             break;
           }
         }
@@ -282,6 +302,7 @@ function hunt(seed) {
       }
       if (!best) break; // boxed in: the run ends here
       committed = best;
+      mode = "STALL";
       stall++, stalls++;
     } else stall = 0;
 
@@ -290,16 +311,18 @@ function hunt(seed) {
       const k = key(...cell), tick = tickOf(path.length - 1);
       if (committed.after.eaten.includes(k) && remaining.delete(k)) {
         eatenAt.set(k, tick);
-        if (committed.after.booms.has(k)) explosions.push({ tick, k, lost: committed.after.booms.get(k) });
+        if (committed.after.booms.has(k)) explosions.push({ tick, k, ...committed.after.booms.get(k) });
         refill();
       }
       slotsAt.push(slots.slice());
+      modeAt.push(mode);
+      nodesAt.push(visits - visitsBefore);
     }
     lengths.push(...committed.after.lengths);
     state = committed.after;
     if (!remaining.has(target)) target = slots.find(Boolean) ?? null;
   }
-  return { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, uneaten: remaining.size, undigested: state.pending };
+  return { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, modeAt, nodesAt, rolls, uneaten: remaining.size, undigested: state.pending };
 }
 
 // Prefer runs that eat everything, then runs that finish digesting it.
@@ -310,10 +333,11 @@ for (let attempt = 0; attempt < 40; attempt++) {
   if (!run || shortfall(r) < shortfall(run)) run = r;
   if (!shortfall(run)) break;
 }
-const { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, uneaten } = run;
+const { path, eatenAt, underStart, explosions, stalls, lengths, slotsAt, modeAt, nodesAt, rolls, uneaten } = run;
 
 const T = tickOf(path.length - 1) + 1; // ticks of movement
-const TOTAL = T + FINALE;
+// Rounded up to whole seconds so the HUD clock's fast digits can run on their own one-second cycle.
+const TOTAL = Math.ceil((T + FINALE) / PER_SEC) * PER_SEC;
 // Tick at which the finale sweep reaches a cell: a left-to-right front with some jitter.
 const sweepAt = (x, y) => T + 6 + Math.round(x * 1.1 + rand(x * 31 + y * 17 + 9) * 6);
 const DUR = `${(TOTAL * TICK).toFixed(2)}s`;
@@ -362,13 +386,13 @@ const HURT = 28;
 const GLITCH = [[-4, 1], [4, -2], [-3, 0], [3, 2], [-2, -1], [2, 0], [-1, 1]];
 const RED_FLASH = [0.22, 0.12, 0.05];
 const hurt = new Array(TOTAL).fill(0), glitch = new Array(TOTAL).fill(""), redFlash = new Array(TOTAL).fill(0);
-for (const { tick } of explosions) {
+for (const { tick, power } of explosions) {
   for (let i = 0; i < HURT && tick + i < TOTAL; i++) hurt[tick + i] = Math.floor(i / 3) % 2 === 0 ? 1 : 0;
   GLITCH.forEach(([dx, dy], i) => {
-    if (tick + i < TOTAL) glitch[tick + i] = `${dx},${dy}`;
+    if (tick + i < TOTAL) glitch[tick + i] = `${Math.round(dx * power)},${Math.round(dy * power)}`;
   });
   RED_FLASH.forEach((v, i) => {
-    if (tick + i < TOTAL) redFlash[tick + i] = Math.max(redFlash[tick + i], v);
+    if (tick + i < TOTAL) redFlash[tick + i] = Math.max(redFlash[tick + i], +(v * Math.min(power, 1.3)).toFixed(2));
   });
 }
 
@@ -417,22 +441,67 @@ function bodyPattern(accent) {
   return `<pattern id="paint" patternUnits="userSpaceOnUse" x="0" y="0" width="${WIDTH}" height="${HEIGHT}">${cells}</pattern>`;
 }
 
-// Readout digits change only when their value does: one text element per value, shown for its span.
-function readout(id, x, valueAt) {
-  const spans = [];
-  for (let t = 0; t < TOTAL; t++) {
-    const v = valueAt(t);
-    if (!spans.length || spans.at(-1).v !== v) spans.push({ v, from: t, to: t });
-    else spans.at(-1).to = t;
+// ---- HUD ---------------------------------------------------------------------------------------
+// Everything the HUD shows is read off the simulation, one value per tick.
+const pad = (n, w) => String(n).padStart(w, "0");
+const headAt = (t) => path[Math.min(t, T - 1) + START_LEN - 1];
+const targetAt = (t) => (t < T ? slotsAt[Math.min(t, slotsAt.length - 1)][0] : null);
+const at = (list, t) => list[Math.min(t, list.length - 1)];
+const lastBoomAt = (t) => explosions.findLast((e) => e.tick <= t) ?? null;
+const shaken = (t) => { const e = lastBoomAt(t); return !!e && t - e.tick < HURT; };
+
+// Each field is a label over a fixed-width value; `hot` turns the value red.
+const FIELDS = [
+  ["LEN", (t) => pad(lengthAt[t], 3)],
+  ["EATEN", (t) => `${pad(eatenCountAt(t), 3)}/${pad(food.size, 3)}`],
+  ["TARGET", (t) => { const k = targetAt(t); if (!k) return "--,-"; const [x, y] = k.split(","); return `${pad(x, 2)},${y}`; }],
+  ["RANGE", (t) => {
+    const k = targetAt(t); if (!k) return "--";
+    const [x, y] = k.split(",").map(Number), [hx, hy] = headAt(t);
+    return pad(Math.min(99, Math.abs(x - hx) + Math.abs(y - hy)), 2);
+  }],
+  ["NODES", (t) => (t < T ? pad(Math.min(9999, at(nodesAt, t)), 4) : "----")],
+  ["STATE", (t) => (t >= T ? "SWEEP" : shaken(t) ? "BOOM!" : at(modeAt, t).padEnd(5)), (t) => t < T && shaken(t)],
+  [`ROLL p&lt;${BOMB_RATE.toFixed(2).slice(1)}`, (t) => {
+    const k = targetAt(t); if (!k) return "--- -----";
+    const r = rolls.get(k);
+    return `${r.toFixed(2).slice(1)} ${r < BOMB_RATE ? "ARMED" : "SAFE "}`;
+  }, (t) => { const k = targetAt(t); return !!k && rolls.get(k) < BOMB_RATE; }],
+  ["BOMBS", (t) => pad(explosions.filter((e) => e.tick <= t).length, 2)],
+  ["YIELD", (t) => { const e = lastBoomAt(t); return e ? `${e.power.toFixed(2)}× −${pad(e.lost.length, 2)}` : "-.--× −--"; }, shaken],
+  ["CLOCK", (t) => `${pad(Math.floor(t / PER_SEC), 3)}.`],
+];
+const COL = BOARD_W / FIELDS.length;
+const CW = 6.6, LH = 16; // value glyph advance and strip spacing
+
+// A value is drawn per character position: a vertical strip of every glyph that position ever
+// shows, slid into the clip window by keyframes only when that character changes.
+function strips(id, x0, values, hot) {
+  let svg = "", css = "";
+  for (let p = 0; p < values[0].length; p++) {
+    const glyphs = [], seq = values.map((v, t) => {
+      const g = v[p] + (hot[t] ? "!" : "");
+      const i = glyphs.indexOf(g);
+      return i < 0 ? glyphs.push(g) - 1 : i;
+    });
+    const x = (x0 + (p + 0.5) * CW).toFixed(1);
+    const text = glyphs.map((g, i) => `<text x="${x}" y="${VALUE_Y + i * LH}"${g.length > 1 ? ` fill="${DAMAGE_RED}"` : ""}>${g[0]}</text>`).join("");
+    if (glyphs.length === 1) svg += text;
+    else {
+      svg += `<g class="st" style="animation-name:${id}${p}">${text}</g>`;
+      css += keyframes(`${id}${p}`, (t) => seq[t], (i) => `translate:0 ${-i * LH}px`);
+    }
   }
-  if (spans.length === 1) return `<text x="${x}" y="${METER_TOP + 9}" class="ro">${String(spans[0].v).padStart(2, "0")}</text>`;
-  return spans
-    .map((s, i) => {
-      const name = `${id}${i}`;
-      return `<text x="${x}" y="${METER_TOP + 9}" class="ro" style="animation-name:${name}">${String(s.v).padStart(2, "0")}</text><style>@keyframes ${name}{0%{opacity:0}${pct(s.from)}{opacity:1}${s.to + 1 < TOTAL ? `${pct(s.to + 1)}{opacity:0}` : ""}100%{opacity:${s.to + 1 >= TOTAL ? 1 : 0}}}</style>`;
-    })
-    .join("\n");
+  return { svg, css };
 }
+
+// The length trace: a stepped line of the body's length over the loop, explosions marked in red.
+const gx = (t) => PAD + (t / (TOTAL - 1)) * BOARD_W;
+const peak = Math.max(...lengthAt);
+const gy = (n) => GRAPH_BOT - 2 - (n / peak) * (GRAPH_BOT - GRAPH_TOP - 6);
+let trace = `M${gx(0).toFixed(1)} ${gy(lengthAt[0]).toFixed(1)}`;
+for (let t = 1; t < T; t++) if (lengthAt[t] !== lengthAt[t - 1]) trace += `H${gx(t).toFixed(1)}V${gy(lengthAt[t]).toFixed(1)}`;
+trace += `H${gx(T - 1).toFixed(1)}`;
 
 function render(theme) {
   // Board: empty cells everywhere, active squares on top until eaten, back when the loop restarts.
@@ -449,30 +518,33 @@ function render(theme) {
       const delay = ((sweepAt(x, y) - (T + 6)) * TICK).toFixed(3);
       sweep += `<rect class="sw" style="--a:${a};--b:${b};--c:${c};animation-delay:${delay}s" x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}"/>`;
     }
-  // Explosions: a colour blast wave across nearby squares, a big flash, two shockwave rings, 24
-  // glowing shards, and the snake's lost tail blown off as tumbling debris.
+  // Explosions, scaled by each bomb's power: a colour blast wave across nearby squares, a flash,
+  // shockwave rings, glowing shards, and the snake's lost tail blown off as tumbling debris.
   let booms = "";
   const cellRect = (x, y) => `x="${cx(x) - CELL / 2}" y="${cy(y) - CELL / 2}" width="${CELL}" height="${CELL}"`;
-  explosions.forEach(({ tick, k, lost }, e) => {
+  explosions.forEach(({ tick, k, lost, power }, e) => {
     const [x, y] = k.split(",").map(Number);
     const at = (t) => (t * TICK).toFixed(3), delay = at(tick);
-    for (let dx = -2; dx <= 2; dx++)
-      for (let dy = -2; dy <= 2; dy++) {
+    const reach = power < 0.8 ? 1 : power < 1.25 ? 2 : 3; // blast-wave radius in squares
+    const scale = `--s:${power.toFixed(2)};`;
+    for (let dx = -reach; dx <= reach; dx++)
+      for (let dy = -reach; dy <= reach; dy++) {
         const d = Math.abs(dx) + Math.abs(dy);
-        if (!d || d > 2 || !inside(x + dx, y + dy)) continue;
+        if (!d || d > reach || !inside(x + dx, y + dy)) continue;
         const [a, b] = [1, 2].map((n) => colours[Math.floor(rand(e * 53 + dx * 7 + dy * 11 + n * 97) * colours.length)]);
         booms += `<rect class="blast" style="--a:${a};--b:${b};animation-delay:${at(tick + d)}s" ${cellRect(x + dx, y + dy)}/>`;
       }
-    booms += `<rect class="flash" style="animation-delay:${delay}s" ${cellRect(x, y)} fill="${colours[(e + 3) % colours.length]}"/>`;
-    for (let s = 0; s < 24; s++) {
-      const angle = (s / 24) * Math.PI * 2 + rand(e * 31 + s) * 0.3;
-      const dist = 30 + rand(e * 17 + s * 3) * 44;
-      const size = 5 + Math.round(rand(e * 7 + s * 11) * 5);
+    booms += `<rect class="flash" style="${scale}animation-delay:${delay}s" ${cellRect(x, y)} fill="${colours[(e + 3) % colours.length]}"/>`;
+    const shards = Math.round(12 + 14 * power);
+    for (let s = 0; s < shards; s++) {
+      const angle = (s / shards) * Math.PI * 2 + rand(e * 31 + s) * 0.3;
+      const dist = (22 + rand(e * 17 + s * 3) * 36) * power;
+      const size = Math.round((4 + rand(e * 7 + s * 11) * 5) * Math.sqrt(power));
       const c = colours[Math.floor(rand(e * 13 + s * 5) * colours.length)];
       booms += `<rect class="shard" style="color:${c};--dx:${(Math.cos(angle) * dist).toFixed(1)}px;--dy:${(Math.sin(angle) * dist).toFixed(1)}px;--r:${Math.round(rand(e + s * 19) * 360)}deg;animation-delay:${delay}s" x="${cx(x) - size / 2}" y="${cy(y) - size / 2}" width="${size}" height="${size}" fill="${c}"/>`;
     }
-    booms += `<rect class="ring" style="animation-delay:${delay}s" ${cellRect(x, y)} fill="none" stroke="${colours[e % colours.length]}" stroke-width="2.5"/>`;
-    booms += `<rect class="ring" style="animation-delay:${at(tick + 3)}s" ${cellRect(x, y)} fill="none" stroke="${colours[(e + 2) % colours.length]}" stroke-width="1.5"/>`;
+    booms += `<rect class="ring" style="${scale}animation-delay:${delay}s" ${cellRect(x, y)} fill="none" stroke="${colours[e % colours.length]}" stroke-width="2.5"/>`;
+    if (power >= 0.8) booms += `<rect class="ring" style="${scale}animation-delay:${at(tick + 3)}s" ${cellRect(x, y)} fill="none" stroke="${colours[(e + 2) % colours.length]}" stroke-width="1.5"/>`;
     // Debris: each blown-off tail square tumbles away from the blast, flickering red as it goes.
     lost.forEach(([lx, ly], j) => {
       const vx = lx - x || rand(e * 3 + j) - 0.5, vy = ly - y || rand(e * 5 + j) - 0.5, len = Math.hypot(vx, vy);
@@ -487,26 +559,38 @@ function render(theme) {
     })
     .join("\n");
 
-  // Meter: 96 bars stepping on the snake's beat, a beam advancing one bar per move.
-  const n = Math.floor(BOARD_W / 8.25);
-  let bars = "", hot = [];
-  for (let i = 0; i < n; i++) {
-    const h = Math.min(1, 0.2 + 0.55 * ((Math.sin(i / 6) + 1) / 2) * (0.5 + 0.5 * rand(i)) + 0.25 * rand(i + 31));
-    const isHot = rand(i + 63) > 0.94;
-    const x = (PAD + (i + 0.5) * (BOARD_W / n)).toFixed(1);
-    if (isHot) hot.push(x);
-    bars += `<line class="bar${isHot ? " hot" : ""}" style="animation-delay:${(-(i % 8) * TICK).toFixed(3)}s" x1="${x}" x2="${x}" y1="${METER_TOP + METER_PAD + METER_H}" y2="${(METER_TOP + METER_PAD + METER_H - h * METER_H).toFixed(1)}"/>`;
+  // HUD readouts, column dividers and the trace's ruler.
+  let hud = "", hudCss = "";
+  FIELDS.forEach(([label, valueAt, hotAt = () => false], i) => {
+    const x0 = PAD + i * COL + 8;
+    const values = Array.from({ length: TOTAL }, (_, t) => valueAt(t));
+    const hot = Array.from({ length: TOTAL }, (_, t) => hotAt(t));
+    const { svg, css } = strips(`v${i}`, x0, values, hot);
+    hud += svg;
+    hudCss += css;
+    if (label === "CLOCK") {
+      // Hundredths run on their own one-second cycle (TOTAL is whole seconds, so they stay in step).
+      const xs = (x0 + 4 * CW + CW).toFixed(1);
+      const ticks = Array.from({ length: PER_SEC }, (_, j) => `<text x="${xs}" y="${VALUE_Y + j * LH}">${pad(Math.round((j * 100) / PER_SEC), 2)}</text>`).join("");
+      hud += `<g class="clk">${ticks}</g><text x="${(x0 + 6 * CW + CW / 2).toFixed(1)}" y="${VALUE_Y}" class="unit">s</text>`;
+    }
+  });
+  const labels = FIELDS.map(([label], i) => `<text x="${(PAD + i * COL + 8).toFixed(1)}" y="${LABEL_Y}">${label}</text>`).join("");
+  const dividers = FIELDS.slice(1).map((_, i) => `<line x1="${(PAD + (i + 1) * COL).toFixed(1)}" x2="${(PAD + (i + 1) * COL).toFixed(1)}" y1="${LABEL_Y - 8}" y2="${VALUE_Y + 3}"/>`).join("");
+  let ruler = "";
+  for (let s = 0; s * PER_SEC < TOTAL; s++) {
+    const x = gx(s * PER_SEC).toFixed(1), major = s % 10 === 0;
+    ruler += `<line x1="${x}" x2="${x}" y1="${GRAPH_BOT + 1}" y2="${GRAPH_BOT + (major ? 6 : 3)}"${major ? ' stroke-opacity="1"' : ""}/>`;
   }
-  const beamW = 40;
-  const ro = [
-    ["len", (t) => lengthAt[t]],
-    ["eat", (t) => eatenCountAt(t)],
-    ["sum", () => data.totalContributions],
-  ];
-  const readouts = hot
-    .slice(0, 3)
-    .map((x, i) => `${readout(ro[i][0], x, ro[i][1])}<line x1="${x}" x2="${x}" y1="${METER_TOP + 12}" y2="${METER_TOP + 15}" stroke="${theme.accent}" stroke-opacity=".5"/>`)
-    .join("\n");
+  const marks = explosions
+    .map(({ tick, power }) => {
+      const x = gx(tick).toFixed(1);
+      return `<line x1="${x}" x2="${x}" y1="${GRAPH_TOP}" y2="${GRAPH_BOT}" stroke="${DAMAGE_RED}" stroke-opacity=".55" stroke-dasharray="1 2"/><rect x="${(+x - 1.5 * power).toFixed(1)}" y="${(GRAPH_BOT - 1.5 * power).toFixed(1)}" width="${(3 * power).toFixed(1)}" height="${(3 * power).toFixed(1)}" fill="${DAMAGE_RED}"/>`;
+    })
+    .join("");
+  const seconds = (TOTAL * TICK).toFixed(1);
+  const footL = `PATHFINDER BFS · TIME-AWARE BODY · HEAD–TAIL GAP ≥ 1 · DIGEST 1/${DIGEST} · BOMB p=${BOMB_RATE.toFixed(2)} · YIELD ${POWER[0].toFixed(1)}–${POWER[1].toFixed(1)}×`;
+  const footR = `SEED ${pad(daySeed, 5)} · ${food.size} SQ · ${data.totalContributions.toLocaleString("en-US")} CONTRIBUTIONS · LOOP ${seconds}s`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${WIDTH} ${HEIGHT}" width="${WIDTH}" height="${HEIGHT}">
 <defs>
@@ -516,7 +600,9 @@ ${bodyPattern(theme.accent)}
 ${noisePattern("noiseA", 11)}
 ${noisePattern("noiseB", 97)}
 <filter id="rgb" x="-5%" y="-5%" width="110%" height="110%"><feColorMatrix in="SourceGraphic" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="r"/><feOffset in="r" dx="3" result="ro"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0" result="gb"/><feOffset in="gb" dx="-2" result="gbo"/><feBlend in="ro" in2="gbo" mode="screen"/></filter>
-<clipPath id="meter"><rect x="${PAD}" y="${METER_TOP + METER_PAD}" width="${BOARD_W}" height="${METER_H}"/></clipPath>
+<clipPath id="vals"><rect x="${PAD}" y="${VALUE_Y - 11}" width="${BOARD_W}" height="15"/></clipPath>
+<mask id="wipe" maskUnits="userSpaceOnUse" x="0" y="0" width="${WIDTH}" height="${HEIGHT}"><rect class="wipe" x="${PAD}" y="${GRAPH_TOP - 4}" width="${BOARD_W + 2}" height="${GRAPH_BOT - GRAPH_TOP + 8}" fill="#fff"/></mask>
+<linearGradient id="area" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${theme.accent}" stop-opacity=".28"/><stop offset="1" stop-color="${theme.accent}" stop-opacity="0"/></linearGradient>
 </defs>
 <style>
 .food{animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:steps(1,end)}
@@ -525,8 +611,8 @@ ${keyframes("reveal", (t) => bodyDash(t), (v) => v)}
 .snake{animation:fade ${DUR} steps(1,end) infinite}
 @keyframes fade{0%{opacity:1}${pct(T + 2)}{opacity:.6}${pct(T + 4)}{opacity:.3}${pct(T + 6)}{opacity:0}100%{opacity:1}}
 .head{filter:drop-shadow(0 0 4px ${theme.accent});animation:head ${DUR} steps(1,end) infinite}
-/* Blinking squares (bombs look the same) strobe about three times a second, cycling the palette
-   with a matching glow; each slot is out of phase with the others. */
+/* The blinking square (a bomb looks the same) strobes about three times a second, cycling the
+   palette with a matching glow; with several slots each is out of phase with the others. */
 .slot{animation-duration:${DUR};animation-timing-function:steps(1,end);animation-iteration-count:infinite}
 .slot rect{filter:drop-shadow(0 0 5px currentColor);animation:strobe ${(0.32 * PALETTE.length).toFixed(2)}s steps(1,end) infinite}
 /* Explosions: a coloured flash blooms from the bomb under two bursting rings, glowing shards in
@@ -546,8 +632,8 @@ ${keyframes("redflash", (t) => redFlash[t], (v) => `opacity:${v}`)}
 .hurt{opacity:0;animation:hurt ${DUR} steps(1,end) infinite}
 ${keyframes("hurt", (t) => hurt[t], (v) => `opacity:${v}`)}
 @keyframes shard{0%{opacity:1;transform:translate(0,0) rotate(0) scale(1)}${pct(12)}{opacity:1;transform:translate(calc(var(--dx) * .85),calc(var(--dy) * .85)) rotate(calc(var(--r) * .85)) scale(.8)}${pct(20)}{opacity:0;transform:translate(var(--dx),var(--dy)) rotate(var(--r)) scale(.3)}100%{opacity:0}}
-@keyframes ring{0%{opacity:1;transform:scale(1)}${pct(12)}{opacity:0;transform:scale(7)}100%{opacity:0}}
-@keyframes flash{0%{opacity:1;transform:scale(1)}${pct(8)}{opacity:0;transform:scale(4)}100%{opacity:0}}
+@keyframes ring{0%{opacity:1;transform:scale(1)}${pct(12)}{opacity:0;transform:scale(calc(5 * var(--s)))}100%{opacity:0}}
+@keyframes flash{0%{opacity:1;transform:scale(1)}${pct(8)}{opacity:0;transform:scale(calc(3 * var(--s)))}100%{opacity:0}}
 @keyframes strobe{${PALETTE.map((c, i) => `${((i * 100) / PALETTE.length).toFixed(2)}%{opacity:1;fill:${c};color:${c}}${(((i + 0.55) * 100) / PALETTE.length).toFixed(2)}%{opacity:0}`).join("")}100%{opacity:0}}
 /* Finale sweep: each cell flickers through three palette colours, diffusion-style, then clears. */
 .sw{opacity:0;animation:sweep ${DUR} steps(1,end) infinite}
@@ -570,14 +656,23 @@ ${keyframes("head", (t) => path[Math.min(t, T - 1) + START_LEN - 1], ([x, y]) =>
 .sa{animation:sa ${DUR} steps(1,end) infinite}.sb{animation:sb ${DUR} steps(1,end) infinite}
 ${keyframes("sa", (t) => shimmerA[t], (v) => `opacity:${v}`)}
 ${keyframes("sb", (t) => shimmerB[t], (v) => `opacity:${v}`)}
-.bar{stroke:${theme.bar};stroke-opacity:.45;stroke-width:1;transform-box:fill-box;transform-origin:bottom;animation:sway ${(8 * TICK).toFixed(3)}s steps(4,end) infinite alternate}
-.bar.hot{stroke:${theme.accent};stroke-opacity:1}
-@keyframes sway{from{transform:scaleY(.72)}to{transform:scaleY(1)}}
-.beam{animation:beam ${(n * TICK).toFixed(2)}s steps(${n},end) infinite}
-@keyframes beam{from{transform:translateX(${-beamW}px)}to{transform:translateX(${BOARD_W}px)}}
-.ro{font:500 9px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:${theme.text};text-anchor:middle;letter-spacing:.06em;opacity:0;animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:steps(1,end)}
-text.ro:not([style]){opacity:1}
-@media (prefers-reduced-motion:reduce){*{animation:none!important}.ro{opacity:1}}
+/* HUD: values step on the snake's beat; the trace is wiped in left to right as the loop plays,
+   with a cursor riding the current length. */
+.hud-l{font:500 6.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.16em;fill:${theme.bar}}
+.hud-v{font:500 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:${theme.text};text-anchor:middle}
+.hud-v .unit{fill:${theme.bar};font-size:8px}
+.hud-f{font:500 6px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.12em;fill:${theme.bar};fill-opacity:.7}
+.st{animation-duration:${DUR};animation-iteration-count:infinite;animation-timing-function:steps(1,end)}
+.clk{animation:clk 1s steps(${PER_SEC},end) infinite}
+@keyframes clk{to{translate:0 ${-PER_SEC * LH}px}}
+${hudCss}
+.wipe{transform-box:fill-box;transform-origin:left;animation:wipe ${DUR} linear infinite}
+@keyframes wipe{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.cur{animation:cur ${DUR} linear infinite}
+@keyframes cur{from{translate:0 0}to{translate:${BOARD_W}px 0}}
+.dot{filter:drop-shadow(0 0 3px ${theme.accent});animation:dot ${DUR} steps(1,end) infinite}
+${keyframes("dot", (t) => (t < T ? lengthAt[t] : lengthAt[T - 1]), (n) => `translate:0 ${gy(n).toFixed(1)}px`)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
 </style>
 <g class="screen">
 <g fill="${theme.dots[0]}">${board}</g>
@@ -593,9 +688,15 @@ ${Array.from({ length: BLINKING }, (_, i) => `<g class="slot" opacity="0" style=
 </g>
 <rect class="redflash" x="${PAD - 1}" y="${PAD - 1}" width="${BOARD_W + 2}" height="${BOARD_H + 2}" fill="${DAMAGE_RED}"/>
 <g>${booms}</g>
-<line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${METER_TOP + METER_PAD + METER_H + 0.5}" y2="${METER_TOP + METER_PAD + METER_H + 0.5}" stroke="${theme.line}"/>
-<g clip-path="url(#meter)">${bars}<rect class="beam" x="${PAD}" y="${METER_TOP + METER_PAD}" width="${beamW}" height="${METER_H}" fill="${theme.accent}" fill-opacity=".07"/><line class="beam" x1="${PAD + beamW}" x2="${PAD + beamW}" y1="${METER_TOP + METER_PAD}" y2="${METER_TOP + METER_PAD + METER_H}" stroke="${theme.accent}" stroke-opacity=".6"/></g>
-${readouts}
+<g stroke="${theme.line}"><line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${HUD_TOP + 0.5}" y2="${HUD_TOP + 0.5}"/><path d="M${PAD + 0.5} ${HUD_TOP + 5}V${HUD_TOP + 0.5}M${PAD + BOARD_W - 0.5} ${HUD_TOP + 5}V${HUD_TOP + 0.5}" stroke="${theme.bar}"/>${dividers}</g>
+<g class="hud-l">${labels}</g>
+<g class="hud-v" clip-path="url(#vals)">${hud}</g>
+<g stroke="${theme.line}"><line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${((GRAPH_TOP + GRAPH_BOT) / 2).toFixed(1)}" y2="${((GRAPH_TOP + GRAPH_BOT) / 2).toFixed(1)}" stroke-dasharray="1 3"/><line x1="${PAD}" x2="${PAD + BOARD_W}" y1="${GRAPH_BOT + 0.5}" y2="${GRAPH_BOT + 0.5}"/></g>
+<g stroke="${theme.bar}" stroke-opacity=".5">${ruler}</g>
+<text class="hud-l" x="${PAD + 2}" y="${GRAPH_TOP + 6}">LENGTH</text><text class="hud-l" x="${PAD + BOARD_W - 2}" y="${GRAPH_TOP + 6}" text-anchor="end">PEAK ${pad(peak, 3)}</text>
+<g mask="url(#wipe)"><path d="${trace}V${GRAPH_BOT}H${PAD}Z" fill="url(#area)"/><path d="${trace}" fill="none" stroke="${theme.accent}" stroke-width="1.2" stroke-linejoin="round"/>${marks}</g>
+<g class="cur"><line x1="${PAD}" x2="${PAD}" y1="${GRAPH_TOP - 3}" y2="${GRAPH_BOT + 3}" stroke="${theme.accent}" stroke-opacity=".7"/><rect class="dot" x="${PAD - 2}" y="-2" width="4" height="4" fill="${theme.accent}"/></g>
+<text class="hud-f" x="${PAD}" y="${FOOT_Y}">${footL}</text><text class="hud-f" x="${PAD + BOARD_W}" y="${FOOT_Y}" text-anchor="end">${footR}</text>
 </g>
 </svg>
 `;
@@ -603,4 +704,4 @@ ${readouts}
 
 mkdirSync(out, { recursive: true });
 for (const theme of Object.values(themes)) writeFileSync(join(out, theme.file), render(theme));
-console.log(`${food.size} squares (${uneaten} uneaten, ${explosions.length} bombs), ${T} moves (${stalls} stalls), ${DUR} loop, max length ${Math.max(...lengthAt)}, ${data.totalContributions} contributions`);
+console.log(`${food.size} squares (${uneaten} uneaten, ${explosions.length} bombs, power ${explosions.length ? Math.min(...explosions.map((e) => e.power)).toFixed(2) + "–" + Math.max(...explosions.map((e) => e.power)).toFixed(2) : "-"}), ${T} moves (${stalls} stalls), ${DUR} loop, max length ${Math.max(...lengthAt)}, ${data.totalContributions} contributions`);
